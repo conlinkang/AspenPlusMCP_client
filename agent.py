@@ -131,8 +131,82 @@ def fetch_manifest(timeout: float = 8.0) -> dict:
     return post("/client", {"token": TOKEN}, timeout=timeout, retry=False)
 
 
+_HOST: list = []
+_SHELLS = {"python.exe", "pythonw.exe", "py.exe", "cmd.exe", "bash.exe", "sh.exe", "conhost.exe", "uv.exe", "uvx.exe", "node.exe", "powershell.exe", "pwsh.exe"}
+_HOST_NAMES = {"codex.exe": "Codex", "chatgpt.exe": "the ChatGPT app", "claude.exe": "Claude", "code.exe": "VS Code",
+               "cursor.exe": "Cursor"}
+
+
+def _ancestors(limit: int = 8) -> list:
+    """自己往上的行程名稱（小寫），用 Toolhelp32 快照（不碰 COM，任何執行緒都能叫）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class PE(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(2, 0)                 # TH32CS_SNAPPROCESS
+    procs = {}
+    try:
+        pe = PE()
+        pe.dwSize = ctypes.sizeof(PE)
+        ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            procs[pe.th32ProcessID] = (pe.th32ParentProcessID, pe.szExeFile.lower())
+            ok = k32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        k32.CloseHandle(snap)
+    out, pid = [], os.getppid()
+    while pid in procs and len(out) < limit:
+        parent, name = procs[pid]
+        out.append(name)
+        if parent == pid:
+            break
+        pid = parent
+    return out
+
+
+def host_app() -> str | None:
+    """啟動這支 agent 的應用程式（Codex、Claude…），認不出來回 None。只算一次。"""
+    if not _HOST:
+        name = None
+        try:
+            chain = [n for n in _ancestors() if n not in _SHELLS]
+            if chain:
+                name = _HOST_NAMES.get(chain[0], chain[0][:-4] if chain[0].endswith(".exe") else chain[0])
+                if chain[0] == "codex.exe" and len(chain) > 1 and chain[1] == "chatgpt.exe":
+                    name = "Codex (the ChatGPT app)"
+        except Exception:                                     # noqa: BLE001
+            name = None
+        _HOST.append(name)
+    return _HOST[0]
+
+
+def restart_text() -> str:
+    """「要重開哪個程式」那一句。開新對話不夠：跑這個 Aspen 連線的程式要整個重開。"""
+    host = host_app()
+    return ("close {} completely (every window, and its icon in the system tray if it has one) and open it again. "
+            "A new chat is not enough: the program that runs this Aspen connection must restart to load the new "
+            "files".format(host or "the app that runs this Aspen connection (Claude or Codex)"))
+
+
+def _running_note(latest: str) -> str:
+    return ("The files on this computer are already the course version ({}), but this running copy ({}) was started at {}, "
+            "before they were updated, so it still runs the old code and the course server still sees the old "
+            "version. Nothing needs to be downloaded: tell the student to {}.".format(
+                latest, CLIENT_ID, time.strftime("%Y-%m-%d %H:%M", time.localtime(STARTED_AT)), restart_text()))
+
+
 def client_status() -> dict:
-    """本機的檔案和課程目前的版本一樣嗎。只查不改。"""
+    """本機的檔案和課程目前的版本一樣嗎，正在跑的這份又是不是。只查不改。
+
+    2026-11-15 回報 1a89／4e4a：檔案已經換新、agent 沒重開時，以前回 up_to_date=true 但 yours 是舊版，
+    client_update 也說「已是課程版本」，而伺服器照正在跑的舊版擋工具。up_to_date 現在看正在跑的那份。
+    """
     try:
         m = fetch_manifest()
     except Exception as exc:                                  # noqa: BLE001
@@ -141,13 +215,18 @@ def client_status() -> dict:
     files = m.get("files") or {"agent.py": m.get("agent"), "bridge.py": m.get("bridge")}
     changed = [name for name, want in files.items() if want and _fp(os.path.join(HERE, name)) != want]
     is_git = os.path.isdir(os.path.join(HERE, ".git"))
-    out = {"checked": True, "up_to_date": not changed, "changed_files": changed,
-           "yours": CLIENT_ID, "latest": "{}.{}".format(str(m.get("agent"))[:10], str(m.get("bridge"))[:10]),
-           "git_clone": is_git}
+    latest = "{}.{}".format(str(m.get("agent"))[:10], str(m.get("bridge"))[:10])
+    stale = not changed and CLIENT_ID != latest
+    out = {"checked": True, "up_to_date": not changed and not stale, "files_up_to_date": not changed,
+           "changed_files": changed, "yours": CLIENT_ID, "latest": latest, "git_clone": is_git,
+           "host": host_app()}
     if changed:
         out["next"] = ("Ask the student whether to update now. If they agree, call client_update with confirm=true; "
-                       "it {} and checks the result against the course version. They then close Claude completely "
-                       "and reopen it.".format("runs git pull in this folder" if is_git else "downloads the changed files"))
+                       "it {} and checks the result against the course version. Then {}.".format(
+                           "runs git pull in this folder" if is_git else "downloads the changed files", restart_text()))
+    elif stale:
+        out["restart_required"] = True
+        out["next"] = _running_note(latest)
     return out
 
 
@@ -168,10 +247,14 @@ def client_update(confirm=False) -> dict:
     files = m.get("files") or {"agent.py": m.get("agent"), "bridge.py": m.get("bridge")}
     changed = [name for name, want in files.items() if want and _fp(os.path.join(HERE, name)) != want]
     if not changed:
+        latest = "{}.{}".format(str(m.get("agent"))[:10], str(m.get("bridge"))[:10])
+        if CLIENT_ID != latest:
+            return {"updated": False, "up_to_date": False, "files_up_to_date": True, "restart_required": True,
+                    "yours": CLIENT_ID, "latest": latest, "note": _running_note(latest)}
         return {"updated": False, "up_to_date": True, "note": "Already the course version; nothing to do."}
     needs_pip = "requirements.txt" in changed
     tail = {"restart_required": True,
-            "next": "Tell the student to close Claude completely and open it again" + (
+            "next": "Tell the student to " + restart_text() + (
                 "; requirements.txt changed, so also run: python -m pip install -r requirements.txt" if needs_pip else "")}
 
     if os.path.isdir(os.path.join(HERE, ".git")):
@@ -311,7 +394,8 @@ def client_id() -> str:
     return ".".join(out)
 
 
-CLIENT_ID = client_id()
+CLIENT_ID = client_id()          # 啟動時載入的那份；之後檔案被換掉也不會變（正在跑的程式碼不會重新載入）
+STARTED_AT = time.time()
 
 
 def post(path: str, payload: dict, timeout: float = 60.0, retry: bool = True) -> dict:
@@ -352,11 +436,62 @@ def post(path: str, payload: dict, timeout: float = 60.0, retry: bool = True) ->
                         "restarting; try again later, or ask the "
                         "administrator to check that port 8787 is "
                         "listening.".format(CLOUD, int(sum(RETRY_S)))) from exc
-                raise
+                raise ConnectionError(unreachable_text(reason)) from exc
             log("cloud_refused_retry", path=path, wait_s=wait)
             last = exc
             time.sleep(wait)
     raise last  # 理論上到不了這裡
+
+
+# ── 連不到雲端（多半是 VPN 還沒連）───────────────────────────────────────
+# 2026-12-23 回報 9064：開 Claude 時學校 VPN 還沒連上，/tools 逾時（WinError 10060）、工具清單拿不到；
+# 用戶端只在啟動時要一次清單，之後連上 VPN 也沒有任何 Aspen 工具，要整個重開。現在：
+#   - 每次成功都把清單存一份在 logs/（tools-cache.json）；連不到時先交出這一份，工具照樣在，
+#     呼叫時才會說清楚要連 VPN，連上之後直接再呼叫一次就好；
+#   - 沒有存過（剛裝好）就在 TOOLS_WAIT_S 秒內每 2 秒試一次，還是不行就只給本機的兩支工具；
+#   - 背景每 5 秒試一次，連上了就通知用戶端重新要清單（tools/list_changed；用戶端不理會的話要重開）。
+# 雲端有回應但拒絕（token 錯等）不走這裡，照樣報錯。
+TOOLS_CACHE = LOG_DIR / "tools-cache.json"
+TOOLS_WAIT_S = float(os.environ.get("ASPEN_TOOLS_WAIT_S") or 20)
+
+
+def unreachable_text(reason="") -> str:
+    return ("Cannot reach the course server {} from this computer{}. It only answers on the CCU campus network. Off campus, "
+            "connect the school VPN first, then call the same tool again; Claude does not need to be restarted for that. "
+            "This is not a problem with Aspen or the model, and it was not counted against the usage limit.".format(
+                CLOUD, " ({})".format(reason) if reason else ""))
+
+
+def cloud_reachable(timeout: float = 2.0) -> bool:
+    """雲端的埠接不接得通。只開一下 TCP 連線，不送任何東西。"""
+    import socket
+    from urllib.parse import urlsplit
+    u = urlsplit(CLOUD)
+    try:
+        with socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _save_tools(tools: list) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = TOOLS_CACHE.with_suffix(".{}.tmp".format(os.getpid()))
+        tmp.write_text(json.dumps({"cloud": CLOUD, "tools": tools}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, TOOLS_CACHE)
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def _saved_tools() -> list:
+    """上一次成功拿到的清單；沒有、壞掉、或是別台伺服器的，回空清單。"""
+    try:
+        data = json.loads(TOOLS_CACHE.read_text(encoding="utf-8"))
+        tools = data["tools"] if data.get("cloud") == CLOUD else []
+        return [t for t in tools if t["name"] and t["description"] is not None and t["inputSchema"] is not None]
+    except Exception:                                         # noqa: BLE001
+        return []
 
 
 class Agent:
@@ -374,7 +509,23 @@ class Agent:
 
         這樣雲端隨時可以增減工具、改參數，學生端不用重裝。
         """
-        return post("/tools", {"token": TOKEN})["tools"]
+        return self.tools_or_saved()[0]
+
+    def tools_or_saved(self) -> tuple:
+        """（清單, 來源）。來源：cloud、saved（連不到，用上次存的）、none（連不到、也沒存過）。"""
+        saved, deadline = _saved_tools(), time.monotonic() + TOOLS_WAIT_S
+        while not cloud_reachable():
+            if saved or time.monotonic() >= deadline:
+                log("tools_unreachable", saved=len(saved))
+                return saved, "saved" if saved else "none"
+            time.sleep(2)
+        try:
+            tools = post("/tools", {"token": TOKEN})["tools"]
+        except ConnectionError as exc:                        # 埠通了又斷；HTTP 的拒絕不是這一類
+            log("tools_unreachable", saved=len(saved), reason=str(exc))
+            return saved, "saved" if saved else "none"
+        _save_tools(tools)
+        return tools, "cloud"
 
     def call(self, tool: str, args: dict) -> dict:
         """轉發呼叫，然後執行雲端指揮的動作，直到雲端說完成。
@@ -559,7 +710,7 @@ def serve_mcp() -> None:
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
 
-    from mcp.server import Server
+    from mcp.server import NotificationOptions, Server
     from mcp.server.stdio import stdio_server
     from mcp.types import TextContent, Tool
 
@@ -567,7 +718,7 @@ def serve_mcp() -> None:
     threading.Thread(target=_startup_check, name="client-check", daemon=True).start()
     log("agent_start", cloud=CLOUD, client=_client_version(),
         python=sys.version.split()[0], budget_s=CALL_BUDGET_S,
-        parent_pid=os.getppid())
+        parent_pid=os.getppid(), host=host_app())
     agent = Agent()
     app = Server("aspen-agent")
 
@@ -598,17 +749,32 @@ def serve_mcp() -> None:
             pool, agent.call, name, arguments)
 
     gate = CallGate(_submit)
+    watching: list = []
+
+    async def _watch_cloud(session):
+        """連不到雲端時在背景等，通了就請用戶端重新要一次工具清單。"""
+        try:
+            while not await asyncio.to_thread(cloud_reachable):
+                await asyncio.sleep(5)
+            log("cloud_back")
+            watching.clear()
+            await session.send_tool_list_changed()
+        except Exception as exc:                              # noqa: BLE001
+            watching.clear()
+            log("cloud_watch_failed", exception="{}: {}".format(type(exc).__name__, exc))
 
     @app.list_tools()
     async def _tools():
         # 只是向雲端要清單，不碰 Aspen —— 不放進 Aspen 執行緒，免得排在一次
         # 長的模擬後面，整個工具清單跟著逾時。
         try:
-            tools = await asyncio.to_thread(agent.list_tools)
+            tools, source = await asyncio.to_thread(agent.tools_or_saved)
         except Exception as exc:
             log("list_tools_failed", exception="{}: {}".format(type(exc).__name__, exc))
             raise
-        log("list_tools", n=len(tools))
+        log("list_tools", n=len(tools), source=source)
+        if source != "cloud" and not watching:
+            watching.append(asyncio.create_task(_watch_cloud(app.request_context.session)))
         return [Tool(name=t["name"], description=t["description"],
                      inputSchema=t["inputSchema"]) for t in tools] + [
             Tool(name=t["name"], description=t["description"], inputSchema=t["inputSchema"]) for t in LOCAL_TOOLS]
@@ -634,7 +800,7 @@ def serve_mcp() -> None:
 
     async def main():
         async with stdio_server() as (r, w):
-            await app.run(r, w, app.create_initialization_options())
+            await app.run(r, w, app.create_initialization_options(NotificationOptions(tools_changed=True)))
 
     try:
         asyncio.run(main())
@@ -724,16 +890,23 @@ def selftest(bkp: str) -> int:
 
 LOCAL_TOOLS = (
     {"name": "client_status",
-     "description": ("[Client] Check whether the agent.py/bridge.py on this computer are the course's current version. "
+     "description": ("[Client] Check whether this computer reaches the course server and whether its agent.py/bridge.py are "
+                     "the course's current version. If this is one of only two Aspen tools you have, the course server could "
+                     "not be reached when the tool list was loaded: call it and follow the reply (school VPN). "
                      "Only asks the course server; changes nothing. Call it when a tool reply says client_update or "
-                     "client_outdated, when a long call keeps timing out, or when the student asks about updates."),
+                     "client_outdated, when a long call keeps timing out, or when the student asks about updates. "
+                     "up_to_date is about the copy that is RUNNING: files_up_to_date=true with restart_required=true "
+                     "means the files were already updated but this program started before that, so only a restart "
+                     "of the app (named in 'host') is needed."),
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "client_update",
      "description": ("[Client] Update agent.py/bridge.py on this computer to the course's current version. Ask the student "
                      "first and pass confirm=true ONLY after they agreed. It runs git pull when this folder is a git copy "
                      "without local changes, otherwise downloads the changed files; either way the result is checked "
                      "against the course server and nothing is changed if it does not match. Afterwards the student "
-                     "must close Claude completely and open it again."),
+                     "must close the app running this connection (Claude or Codex) completely and open it again. If "
+                     "the files are already current but this running copy is older, it says so and changes nothing: "
+                     "only the restart is needed."),
      "inputSchema": {"type": "object", "properties": {
          "confirm": {"type": "boolean", "description": "true only after the student said yes"}},
          "required": ["confirm"]}},

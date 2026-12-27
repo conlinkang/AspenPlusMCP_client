@@ -116,7 +116,9 @@
    https://raw.githubusercontent.com/conlinkang/AspenPlusMCP_client/master/requirements.txt
    ），四個檔案放同一個資料夾。
 
-2. 執行：
+2. 先執行 python --version，要印得出版本號。印不出來（或跳出 Microsoft Store、
+   結束代碼 49）代表這台電腦還沒裝 Python，先停下來告訴我，不要往下做。
+   接著執行：
    python -m pip install -r requirements.txt
    python setup_student.py --url http://140.123.126.87:8787 --token 你的token
 
@@ -124,7 +126,9 @@
    哪一個直譯器（例如 D:\Aspen_MCP\.venv\Scripts\python.exe），再用
    --python 那個路徑重新執行，不要自己亂猜或亂裝套件。
 
-4. 執行完告訴我結果，並提醒我要完全關閉再重新打開 Claude Desktop。
+4. 執行完告訴我結果，並提醒我要完全關閉再重新打開 Claude Desktop
+   （右下角通知區的圖示也要按右鍵結束）。重開之前看不到 aspen 工具是正常的，
+   不要因此自己寫程式去操作 Aspen。
 ```
 
 把 `你的token` 換成步驟一領到的那組 token。**這組文字裡只有 token 是
@@ -172,8 +176,12 @@ python setup_student.py --check
 
 ## 步驟四：重新啟動 Claude Desktop
 
-**完全關閉**再重新打開（不是縮到最小化）—— Claude Desktop 只在啟動時
-讀取設定檔，不重開不會生效。
+**完全關閉**再重新打開（不是縮到最小化；右下角通知區的 Claude 圖示要按
+右鍵 → 結束）—— Claude Desktop 只在啟動時讀取設定檔，不重開不會生效。
+
+**在校外的話，先連上學校 VPN 再開 Claude。** 忘了先連也沒關係：連上 VPN
+之後直接再請 Claude 用一次工具就好；只有剛裝好、從來沒連上過的那一次，
+連上 VPN 後若還是只看到 `client_status`、`client_update` 兩支工具，要再重開一次。
 
 打開後在對話裡應該能看到 `aspen` 這個 MCP 工具已經連上。
 
@@ -252,10 +260,11 @@ token 弄丟了、沒存到，或懷疑被別人看到了，可以自己換一�
 | 找不到裝齊 requirements.txt 那些套件的 Python | 用 `--python` 指定正確的直譯器，或在某個環境跑 `pip install -r requirements.txt`（要跟三個 .py 檔同一個資料夾） |
 | 雲端拒絕這組 token | token 複製時漏了字（重新複製一次），或 token 已經重設過（用最新那組）。找不回來就到 `/forgot` [重設一組](#忘記-token)；帳號被停權的話聯絡課程管理者。查詢頁不會再顯示 token |
 | （申請時）沒收到核准信、領取連結過期或已經用過 | 先看垃圾信匣；到 `/status` 輸入 email 再寄一次領取信。token 已經領過卻沒存到的話，到 `/forgot` [自己重設](#忘記-token) |
-| 連不到雲端 | 確認你人在**中正大學**校內網路（目前只開放中正校內，其他學校還沒開放），且網址沒打錯 |
+| 連不到雲端（`Cannot reach the course server`、`WinError 10060`） | 確認你人在**中正大學**校內網路，在校外就先連學校 VPN，然後再呼叫一次（目前只開放中正，其他學校還沒開放）；再確認網址沒打錯 |
+| 執行 `python` 沒反應、跳出 Microsoft Store，或結束代碼 49 | 這台電腦還沒裝 Python。到 python.org 安裝（勾選 Add python.exe to PATH），或用 `--python` 指定已經有的那一個 |
 | 叫不動 Aspen | 這台電腦沒裝 Aspen Plus，或授權沒生效／過期 |
 | （方式 B）AI agent 說抓不到 GitHub 網址 | 確認這台電腦能連外網；倉庫是公開的，不需要登入或授權 |
-| Claude Desktop 裡看不到 aspen 工具 | 確認有**完全關閉**再重開，不是只是切到背景 |
+| Claude Desktop 裡看不到 aspen 工具 | 確認有**完全關閉**再重開（通知區的圖示按右鍵 → 結束），不是只關視窗。還是沒有就執行 `python setup_student.py --check`：它會說設定檔裡有沒有 `aspen`、Claude 有沒有啟動過它 |
 | 工具回覆說 `reopen_required` 或要你重開檔案 | 在已跑過的模型上又加了元件，Aspen 之後會卡住；用 `open_project` 重新開同一個檔，再繼續 |
 | 工具一直 `still_running` 或逾時 | 同樣的參數再呼叫一次；仍不行就把當天的 `logs\` 日誌附給管理者，或請 Claude `report_problem` |
 

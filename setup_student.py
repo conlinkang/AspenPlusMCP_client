@@ -113,7 +113,7 @@ def check_cloud(url: str, token: str) -> bool:
         return say(False, "雲端回應 HTTP {}".format(exc.code))
     except Exception as exc:
         return say(False, "連不到雲端",
-                   "{}\n\n請確認網址正確、而且這台電腦可以連外。".format(exc))
+                   "{}\n\n伺服器只在中正校內網路連得到：在校外請先連上學校 VPN 再跑一次；\n已經在校內的話，請確認網址沒打錯。".format(exc))
 
 
 # ── 3. 測 Aspen ─────────────────────────────────────────────────────
@@ -175,6 +175,26 @@ def write_config(python: Path, url: str, token: str, dry: bool) -> bool:
                "{}\n其他 MCP 設定未更動；原檔已備份為 .json.bak".format(CONFIG))
 
 
+def show_config() -> None:
+    """設定檔裡現在有沒有 aspen、Claude 有沒有真的把它跑起來過（回報 b37b：裝好了卻看不到工具）。不顯示 token。"""
+    try:
+        entry = json.loads(CONFIG.read_text(encoding="utf-8")).get("mcpServers", {}).get("aspen")
+    except (OSError, ValueError, AttributeError):
+        entry = None
+    if not entry:
+        say(False, "Claude Desktop 的設定檔裡沒有 aspen",
+            "{}\n先完全關閉 Claude Desktop（含右下角通知區的圖示），再用 --url 與 --token 重跑一次安裝。".format(CONFIG))
+        return
+    agent = Path((entry.get("args") or [""])[0])
+    say(agent.is_file(), "設定檔裡有 aspen", "agent.py：{}{}".format(agent, "" if agent.is_file() else "（這個檔案不在了）"))
+    logs = sorted((agent.parent / "logs").glob("agent-*.log"))
+    if logs:
+        say(True, "Claude 啟動過它", "最近一次的日誌：{}".format(logs[-1]))
+    else:
+        say(False, "還沒有任何程式啟動過它（沒有 logs 資料夾）",
+            "Claude Desktop 沒有重新讀設定檔：完全關閉（通知區的圖示按右鍵 → 結束）再打開。")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Aspen MCP 學生端安裝")
     parser.add_argument("--url", help="雲端網址")
@@ -208,10 +228,13 @@ def main() -> int:
     print()
     print("=" * 46)
     if args.check:
+        show_config()
+        print()
         print("檢查完畢，沒有寫入任何東西。")
     else:
         print("安裝完成。請**完全關閉 Claude Desktop 再重新開啟** ——")
-        print("它只在啟動時讀設定檔，不重開不會生效。")
+        print("它只在啟動時讀設定檔，不重開不會生效。關掉視窗還不算：")
+        print("右下角通知區的 Claude 圖示要按右鍵 → 結束。在校外請先連 VPN 再開。")
     return 0
 
 
