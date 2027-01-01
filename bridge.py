@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import glob
 import io
+import json
 import os
 import re
 import subprocess
@@ -62,6 +63,68 @@ def _restore_folder_env() -> list:
 
 
 RESTORED_ENV = _restore_folder_env()
+
+
+def _plain(value: Any) -> Any:
+    """節點的值要能轉成 JSON 送出去。少數節點的值是一個 COM 物件（BatchSep 的 \\Data\\Blocks\\<名稱>\\Data），那種當成沒有值；
+    以前整個回覆會變成「Object of type CDispatch is not JSON serializable」，連已經寫好的結果都看不到。"""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return None if hasattr(value, "_oleobj_") or "IDispatch" in type(value).__name__ or "IUnknown" in type(value).__name__ else str(value)
+
+
+class _Raw:
+    """整棵讀的時候用的節點包裝，少走幾趟 COM。
+
+    Aspen 是另一個行程，每次 COM 呼叫不管問什麼都要約 0.7 毫秒，整棵讀的時間就是「呼叫次數」。pywin32 的
+    `for el in node.Elements` 每個子節點多花兩次呼叫（一次取一個、再要一次介面），沒有產生過型別快取的電腦
+    每讀一個屬性還要先問一次名字的編號。這裡編號只問一次、子節點一次取兩百個；讀到的內容和原本的寫法逐節點
+    相同（2026-12-31，dev/verify_subtree_same_live.py）。
+    """
+    __slots__ = ("o",)
+    ids: dict = {}
+
+    def __init__(self, obj):
+        self.o = getattr(obj, "_oleobj_", obj)
+
+    def _get(self, name, *args):
+        code = _Raw.ids.get(name)
+        if code is None:
+            code = _Raw.ids[name] = self.o.GetIDsOfNames(name)
+        return self.o.Invoke(code, 0, 2, True, *args)      # 2 = DISPATCH_PROPERTYGET
+
+    Name = property(lambda self: self._get("Name"))
+    Value = property(lambda self: self._get("Value"))
+    Dimension = property(lambda self: self._get("Dimension"))
+    UnitString = property(lambda self: self._get("UnitString"))
+
+    def AttributeValue(self, code):
+        return self._get("AttributeValue", code)
+
+    def children(self) -> list:
+        """子節點清單（_Raw）。葉節點沒有 Elements，會丟例外，由呼叫端先用 Dimension 避開。"""
+        import pythoncom
+        els = self._get("Elements")
+        els = getattr(els, "_oleobj_", els)
+        if "Count" not in _Raw.ids:
+            _Raw.ids["Count"] = els.GetIDsOfNames("Count")
+        n = els.Invoke(_Raw.ids["Count"], 0, 2, True)
+        if not n:
+            return []
+        it = els.InvokeTypes(-4, 0, 2, (13, 10), ()).QueryInterface(pythoncom.IID_IEnumVARIANT)
+        out: list = []
+        while len(out) < n:
+            got = it.Next(min(200, n - len(out)))
+            if not got:
+                break
+            out.extend(got)
+        return [_Raw(x) for x in out]
+
+
+# 會增減物件、換檔案或讓別的程式碰模型的動作：做完之後記住的選項清單作廢
+_STRUCTURE_OPS = {"open_file", "create_file", "close", "add_element", "remove_element", "row", "reinit", "app_prop", "ui_act"}
 
 
 class BridgeError(Exception):
@@ -267,6 +330,256 @@ def _locked_by(path: str) -> str | None:
 
 def _pid_alive(pid: int) -> bool:
     return pid in _aspen_pids()
+
+
+def _fault_window(pid: int) -> bool:
+    """這個行程是不是開著「An unexpected error has occurred」加傾印檔名的當機視窗。"""
+    import win32gui
+    import win32process
+    found = []
+
+    def child(hwnd, _):
+        text = win32gui.GetWindowText(hwnd)
+        if "An unexpected error has occurred" in text and "ProcessDump" in text:
+            found.append(hwnd)
+        return True
+
+    def top(hwnd, _):
+        try:
+            if win32gui.GetClassName(hwnd) == "#32770" and win32process.GetWindowThreadProcessId(hwnd)[1] == pid:
+                win32gui.EnumChildWindows(hwnd, child, None)
+        except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(top, None)
+    return bool(found)
+
+
+def _excel_notice() -> bool:
+    """Aspen 為了 Calculator 的活頁簿自己叫出來的 Excel，停在「Microsoft has blocked macros from running」安全性通知時，按「停用巨集」。
+
+    那個視窗不關，模擬永遠不會結束（2027-01-01 範例 bioethanol_from_corn、ammonia 各等了 13 分鐘；之後每個要用 Excel 的模型都變成
+    THERE WAS A PROBLEM STARTING OR RUNNING EXCEL）。停用巨集是 Windows 本來就要的結果，儲存格的公式照算。
+    只按由程式啟動（命令列有 -Embedding）的 Excel；使用者自己開的不碰，也不按其他按鈕。回傳 True 表示停用了巨集。
+    """
+    import win32gui
+    import win32process
+    found = []
+
+    def top(hwnd, _):
+        try:
+            if win32gui.IsWindowVisible(hwnd) and win32gui.GetClassName(hwnd) == "NUIDialog":
+                found.append((hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]))
+        except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(top, None)
+    if not found:
+        return False
+    import pythoncom
+    pythoncom.CoInitialize()
+    wmi = win32.GetObject("winmgmts:")
+    import uiautomation as auto
+    with auto.UIAutomationInitializerInThread():
+        for hwnd, pid in found:
+            line = " ".join(str(q.CommandLine) for q in wmi.ExecQuery(
+                "SELECT CommandLine FROM Win32_Process WHERE Name='EXCEL.EXE' AND ProcessId={}".format(pid)))
+            if "-embedding" not in line.lower():
+                continue
+            seen = [c for c, _ in auto.WalkControl(auto.ControlFromHandle(hwnd), maxDepth=12)]
+            # 「正在等候其他應用程式完成 OLE 動作」：別的程式佔用同一份 Excel 時出現，按確定只是繼續等
+            waiting = any(c.ControlTypeName == "TextControl" and "OLE" in c.Name for c in seen)
+            for ctrl in seen:
+                if ctrl.ControlTypeName != "ButtonControl":
+                    continue
+                if ctrl.Name in ("Disable Macros", "停用巨集", "禁用宏"):
+                    ctrl.GetInvokePattern().Invoke()
+                    return True
+                if waiting and ctrl.Name in ("OK", "確定", "确定"):
+                    ctrl.GetInvokePattern().Invoke()
+                    break
+    return False
+
+
+def _workbook_store(path: str, name: str, handle: int, board: str) -> None:
+    """把一個 Excel 檔放進模型旁邊的 .apmbd（Aspen 的複合文件），給 Calculator 用。
+
+    結構（從 V14 範例的 .apmbd 讀出來，2027-01-01 自己寫的檔 Aspen 開得起來、算得出來）：CalcExcel<資料夾>、每個活頁簿一個以編號命名的
+    資料夾，裡面是內嵌的 Excel 文件（.xlsx 是 Package 資料流，.xls 是原檔的內容照搬）；CONTENTS 依序記 [名稱長度][名稱＋0][HANDLE][資料夾編號]。
+    """
+    import struct
+
+    import pythoncom
+    from win32com import storagecon as sc
+    both = sc.STGM_READWRITE | sc.STGM_SHARE_EXCLUSIVE
+    make = both | sc.STGM_CREATE
+    kind = os.path.splitext(path)[1].lower()
+    if os.path.isfile(board):
+        root = pythoncom.StgOpenStorage(board, None, both, None, 0)
+    else:
+        root = pythoncom.StgCreateDocfile(board, make, 0)
+        root.SetClass("{BE0E1CA1-BCFD-11D2-823A-00C04F6E771B}")
+    inside = {e[0] for e in _storage_items(root)}
+    if "PFSEmbedding" not in inside:
+        root.CreateStorage("PFSEmbedding", make, 0, 0).CreateStorage("Root", make, 0, 0)
+    calc = root.OpenStorage("CalcExcel", None, both, None, 0) if "CalcExcel" in inside else root.CreateStorage("CalcExcel", make, 0, 0)
+    rows = []
+    if "CONTENTS" in {e[0] for e in _storage_items(calc)}:
+        raw = calc.OpenStream("CONTENTS", None, both, 0).Read(1 << 20)
+        at = 0
+        while at + 4 <= len(raw):
+            n = struct.unpack_from("<I", raw, at)[0]
+            rows.append([raw[at + 4:at + 3 + n].decode("mbcs", "replace"), *struct.unpack_from("<II", raw, at + 4 + n)])
+            at += 12 + n
+    old = next((q for q in rows if q[0].upper() == name.upper()), None)
+    folder = old[2] if old else max([q[2] for q in rows] or [0]) + 1
+    if str(folder) in {e[0] for e in _storage_items(calc)}:
+        calc.DestroyElement(str(folder))
+    box = calc.CreateStorage(str(folder), make, 0, 0)
+    if kind == ".xls":
+        pythoncom.StgOpenStorage(path, None, sc.STGM_READ | sc.STGM_SHARE_EXCLUSIVE, None, 0).CopyTo([], None, box)
+        clsid, label, form, prog = "{00020820-0000-0000-C000-000000000046}", "Microsoft Excel 2003 Worksheet", "Biff8", "Excel.Sheet.8"
+    else:
+        with open(path, "rb") as f:
+            box.CreateStream("Package", make, 0, 0).Write(f.read())
+        clsid, label, form, prog = (
+            ("{00020832-0000-0000-C000-000000000046}", "Microsoft Excel Worksheet (code)", "ExcelML12", "Excel.SheetMacroEnabled.12")
+            if kind == ".xlsm" else
+            ("{00020830-0000-0000-C000-000000000046}", "Microsoft Excel Worksheet", "ExcelML12", "Excel.Sheet.12"))
+    import pywintypes
+    box.SetClass(clsid)
+    text = b"".join(struct.pack("<I", len(x) + 1) + x.encode("ascii") + b"\0" for x in (label, form, prog))
+    have = {e[0] for e in _storage_items(box)}
+    if "\x01CompObj" in have:
+        box.DestroyElement("\x01CompObj")
+    box.CreateStream("\x01CompObj", make, 0, 0).Write(
+        bytes.fromhex("0100feff030a0000ffffffff") + bytes(pywintypes.IID(clsid)) + text + bytes.fromhex("f439b271") + bytes(12))
+    if "\x01Ole" not in have:
+        box.CreateStream("\x01Ole", make, 0, 0).Write(bytes.fromhex("0100000200000000") + bytes(12))
+    if old:
+        old[1] = handle
+    else:
+        rows.append([name, handle, folder])
+    calc.CreateStream("CONTENTS", make, 0, 0).Write(
+        b"".join(struct.pack("<I", len(q[0]) + 1) + q[0].encode("ascii") + b"\0" + struct.pack("<II", q[1], q[2]) for q in rows))
+    for one in (box, calc, root):
+        one.Commit(0)
+
+
+def _storage_items(storage) -> list:
+    found, listing = [], storage.EnumElements()
+    while True:
+        one = listing.Next(1)
+        if not one:
+            return found
+        found.append(one[0])
+
+
+def _with_excel(work, wait: float = 5.0) -> None:
+    """在另一條執行緒對正在跑的 Excel 做 work(excel)；沒有就什麼都不做。Excel 沒回應時最多等 wait 秒，不拖住這邊。"""
+    def body():
+        import pythoncom
+        pythoncom.CoInitialize()
+        try:
+            work(win32.GetActiveObject("Excel.Application"))      # 沒有在跑就丟例外
+        except Exception:
+            pass
+        finally:
+            pythoncom.CoUninitialize()
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    thread.join(wait)
+
+
+def _excel_books() -> set:
+    """Excel 裡現在有哪些活頁簿。"""
+    names: set = set()
+    _with_excel(lambda excel: names.update(str(w.Name) for w in excel.Workbooks))
+    return names
+
+
+_EXCEL_NOTE = "aspen_mcp_excel_{}.json"     # 暫存資料夾裡的記錄：哪一份 Aspen（行程編號）要用哪個模型的活頁簿
+
+
+def _has_workbook(model: str | None) -> bool:
+    """這個模型有沒有內嵌的活頁簿：.bkp 旁邊的 .apmbd，或 .apwz 裡面的。"""
+    stem, ext = os.path.splitext(model or "")
+    if os.path.isfile(stem + ".apmbd"):
+        return True
+    if ext.lower() != ".apwz":
+        return False
+    import zipfile
+    try:
+        with zipfile.ZipFile(model) as box:
+            return any(n.lower().endswith(".apmbd") for n in box.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _note_excel(pid: int | None, model: str | None) -> None:
+    """執行之前記下「這份 Aspen 會叫出這個模型的活頁簿」（名字是「Worksheet in <模型>」）和當時已經有的。這支程式自己也可能被結束，
+    所以寫在檔案裡。執行中不能去問 Excel：它正在啟動時被別人連上又放開就會自己結束，Aspen 那邊變成 CO_E_SERVER_EXEC_FAILURE
+    （2027-01-01 Membrane1 實測）。"""
+    if not pid or not _has_workbook(model):
+        return
+    stem = ("Worksheet in " + os.path.splitext(os.path.basename(model))[0]).lower()
+    path = os.path.join(tempfile.gettempdir(), _EXCEL_NOTE.format(pid))
+    try:
+        notes = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+        if stem not in notes:
+            notes[stem] = sorted(n for n in _excel_books() if n.lower().startswith(stem))
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(notes, fh, ensure_ascii=False)
+    except (OSError, ValueError):
+        pass
+
+
+def _tidy_excel() -> list:
+    """已經不在的 Aspen 留在 Excel 裡的活頁簿，收掉；回收掉的名字。
+
+    Aspen 不正常結束（當掉、被結束行程）時，Calculator 的活頁簿會留在它叫出來的 Excel 裡，之後所有模型共用那一份 Excel：
+    2027-01-01 範例 CMR+ 的計算區塊因此停在 OLE error 0xe06d7363，或一直不結束，換一個模型也一樣；收掉就正常。
+    只關自己記錄過的模型的（_note_excel），當時就有的、還開著的 Aspen 也在用的不碰；不存檔；一本都不剩、畫面上又看不見才結束 Excel。"""
+    done: list = []
+    notes = glob.glob(os.path.join(tempfile.gettempdir(), _EXCEL_NOTE.format("*")))
+    if not notes:
+        return done
+    alive = set(_aspen_pids())
+    gone, busy, mine = [], set(), {}
+    for note in notes:
+        try:
+            held = json.load(open(note, encoding="utf-8"))
+        except (OSError, ValueError):
+            held = {}
+        if int(re.sub(r"\D", "", os.path.basename(note)) or 0) in alive:
+            busy.update(held)
+        else:
+            gone.append(note)
+            mine.update(held)
+
+    def leftover(name):
+        return any(name.lower().startswith(stem) and name not in before for stem, before in mine.items()) \
+            and not any(name.lower().startswith(stem) for stem in busy)
+
+    def work(excel):
+        for book in [w for w in excel.Workbooks if leftover(str(w.Name))]:
+            name = str(book.Name)
+            book.Close(False)
+            done.append(name)
+        if done and not excel.Workbooks.Count and not excel.Visible:
+            excel.Quit()
+
+    if mine:
+        _with_excel(work)
+    for note in gone:
+        try:
+            os.remove(note)
+        except OSError:
+            pass
+    return done
 
 
 def _kill_pid(pid: int) -> None:
@@ -495,6 +808,10 @@ class Bridge:
         self._cp_handler = None             # WithEvents 的事件物件，跑完就放掉
         self._cp_capture: str = "not_started"
         self.op_count = 0
+        self._in_call: float | None = None          # 進行中的呼叫從什麼時候開始（_guard_loop 看）
+        self._guard: threading.Thread | None = None
+        self._excel_macros_off = False               # 這次執行按掉過 Excel 的巨集封鎖通知（_excel_notice）
+        self._long_options: dict = {}
 
     # ══ 連線與檔案 ══════════════════════════════════════════════════
     def connect(self, version: str | None = None) -> dict:
@@ -517,7 +834,13 @@ class Bridge:
         # 都會）不該順便換了版本。
         progid = "Apwn.Document.{}.0".format(version) if version else self._progid
         try:
-            self.app = win32.Dispatch(progid)
+            try:
+                self.app = win32.Dispatch(progid)
+            except Exception as exc:
+                if getattr(exc, "hresult", None) not in (-2146959355, -2147023170):
+                    raise
+                time.sleep(_RETRY_SLEEP)        # 電腦忙的時候 Aspen 來不及起來（CO_E_SERVER_EXEC_FAILURE）：再試一次就好（2027-01-01）
+                self.app = win32.Dispatch(progid)
             self._progid = progid
             # 記下行程編號。關檔時要確認這一份真的結束了，開檔失敗時也
             # 要能把「別人留下的」和「自己這一份」分開講。
@@ -648,6 +971,7 @@ class Bridge:
         """
         last = None
         attempt = 0
+        _tidy_excel()           # 上一次不正常結束時留下的活頁簿
         for attempt in range(1, _OPEN_ATTEMPTS + 1):
             try:
                 getattr(app, loader)(path)
@@ -789,7 +1113,7 @@ class Bridge:
         return "; ".join(parts)
 
     def save(self, path: str | None = None, overwrite: bool | None = None,
-             export_type: int | None = None) -> dict:
+             export_type: int | None = None, new_only: bool = False) -> dict:
         """把模型寫到檔案。給 path 就另存新檔，再給 export_type 就是匯出。
 
         存檔和匯出走的是不同的 COM 方法（`SaveAs` 對 `Export`），但都是
@@ -800,9 +1124,13 @@ class Bridge:
         先前這裡固定傳 `SaveAs(path, True)` —— 多一個引數就是不同的呼叫，
         這種差異不會報錯，只會在某些情況下產生不一樣的檔案。
         要覆寫就明講。
+
+        `new_only`：檔案已經存在就不寫，回 FILE_EXISTS（新專案一開始就指定路徑時用，免得蓋掉別的模型）。
         """
         if self.app is None:
             return _err("NOT_CONNECTED")
+        if path and new_only and os.path.exists(path):
+            return _err("FILE_EXISTS", "There is already a file at {}".format(path))
         # 目錄不存在時 Aspen 只回「Aspen.Unknown No message available」，
         # 檔被別人開著時回「Unable to open file」——兩個都看不出原因，
         # 但兩個都能在丟給 COM 之前查出來。
@@ -964,6 +1292,12 @@ class Bridge:
         自己開著的 Aspen 視窗。
         """
         pid = self._pid
+        # 關不掉、一直吃 CPU 的模型（2027-01-01 範例 Oil Shale Retorting 等了一小時；等 Excel 的對話框也會）：反正都要關，
+        # 60 秒還沒好就結束那個行程。放掉監聽與 COM 物件也可能卡住，所以整段都算在內。
+        late = threading.Timer(60, _kill_pid, (pid,)) if pid else None
+        if late:
+            late.daemon = True
+            late.start()
         _BANNER.hide()
         self._detach_control_panel()
         if self.app is not None:
@@ -972,12 +1306,16 @@ class Bridge:
             except Exception:
                 pass
             self.app = None
+        if late:
+            late.cancel()
         self._ui_cache.clear()
         self._pid = None
         leftover = False
         if pid and _pid_alive(pid):
             leftover = True
             _kill_pid(pid)
+        if pid:
+            _tidy_excel()
         return _ok({"pid": pid, "had_to_force_close": leftover})
 
     # 應用層級的 COM 屬性。原本有一個專用的 show_gui，但那把「要不要開 GUI」
@@ -996,6 +1334,22 @@ class Bridge:
             return _ok({"name": name, "value": value})
         except Exception as exc:
             return _err("COM_ERROR", repr(exc))
+
+    def attach_workbook(self, path: str, model: str, name: str, handle: int, check: bool = False) -> dict:
+        """把 Excel 檔掛到 Calculator：寫進模型旁邊的 .apmbd。模型要先關著（開著的那份存檔時會蓋掉它），重開之後才生效。
+        check=True 只看檔案在不在（活頁簿與神經網路檔都用它先問）。"""
+        if not os.path.isfile(path):
+            return _err("FILE_NOT_FOUND", path)
+        if check:
+            return _ok({"path": path})
+        if os.path.splitext(path)[1].lower() not in (".xlsx", ".xlsm", ".xls"):
+            return _err("BAD_ARG", "the workbook must be an .xlsx, .xlsm or .xls file")
+        board = os.path.splitext(model)[0] + ".apmbd"
+        try:
+            _workbook_store(path, name, int(handle), board)
+        except Exception as exc:
+            return _err("WRITE_FAILED", "{}: {!r}".format(board, exc))
+        return _ok({"board": board, "size": os.path.getsize(board)})
 
     def engine_files(self, field: str = "LINKEROPT", value=None,
                      write: bool = False) -> dict:
@@ -1056,6 +1410,20 @@ class Bridge:
             return _err("COM_ERROR", repr(exc))
 
     # ══ 樹狀存取 ════════════════════════════════════════════════════
+    def _by_names(self, head: list, rest: list):
+        """從 head 這一層開始，逐段用名稱往下找；遇到二維表時一次用掉兩段。找不到回 None。"""
+        node = self.app.Tree.FindNode("\\" + "\\".join(head))
+        while node is not None and rest:
+            try:
+                wide = len(rest) > 1 and node.Dimension == 2
+            except Exception:
+                wide = False
+            try:
+                node, rest = (node.Elements(rest[0], rest[1]), rest[2:]) if wide else (node.Elements(rest[0]), rest[1:])
+            except Exception:
+                return None
+        return node
+
     def _node(self, path: str, child: str | None = None):
         """找一個節點。
 
@@ -1071,6 +1439,13 @@ class Bridge:
         if self.app is None:
             raise BridgeError("NOT_CONNECTED", "connect first")
         node = self.app.Tree.FindNode(path)
+        if node is None and "/" in path:
+            # FindNode 把名字裡的 / 也當成分隔（成分 H3PO4W/2）：從它的上一層起逐段用名稱找（範例 Diammonium Phosphate，2027-01-01）
+            parts = path.strip("\\").split("\\")
+            at = next(i for i, p in enumerate(parts) if "/" in p)
+            node = self._by_names(parts[:at], parts[at:])
+            if node is None and at > 1:
+                node = self._by_names(parts[:at - 1], parts[at - 1:])       # 二維表的第二維（VALUE\\DHFORM\\H3PO4W/2）：列、欄要一起給
         if node is None:
             raise BridgeError("PATH_NOT_FOUND", path)
         if child is None:
@@ -1081,8 +1456,17 @@ class Bridge:
             found = None
         if found is not None:
             return found
-        # Elements(名稱) 對含空白的名稱同樣無效，只剩逐一列舉比對這條路。
-        # 慢，但這種節點一層通常只有幾十個，而且沒有別的辦法。
+        # 含空白的名稱是二維表的儲存格，兩個標籤要分開給：Elements('TC', 'NBUTYLVA')。一格 0.006 秒；整張表逐一比對，
+        # 五十個元件的表一格要 0.8～4 秒（範例 corn stover，2027-01-01 實測）。名稱對得上才算。
+        labels = child.split(" ")
+        if len(labels) == 2:
+            try:
+                found = node.Elements(*labels)
+                if found is not None and found.Name == child:
+                    return found
+            except Exception:
+                pass
+        # 都不行才逐一列舉比對，慢。
         try:
             for element in node.Elements:
                 if element.Name == child:
@@ -1098,7 +1482,7 @@ class Bridge:
             data = {"exists": True}
             for attr in ("Value", "Dimension", "UnitString", "Basis"):
                 try:
-                    data[attr.lower()] = getattr(node, attr)
+                    data[attr.lower()] = _plain(getattr(node, attr))
                 except Exception:
                     data[attr.lower()] = None
             # HAP_COMPSTATUS(12)：這個節點自己的完成度／執行結果狀態，
@@ -1189,6 +1573,49 @@ class Bridge:
         except Exception as exc:
             return _err("COM_ERROR", repr(exc))
 
+    def activate(self, path: str, on: bool) -> dict:
+        """啟用／停用一個物件（資料瀏覽器右鍵的 Activate／Deactivate；.inp 的 DISABLE 段落）。
+
+        節點屬性 67（HAP_ACTIVATESTATE）：1 啟用、0 停用。2027-01-01 V14 實測：Design-Spec、Sensitivity、Calculator、
+        block 寫了都有效，輸入檔的 DISABLE 段落跟著出現或消失，狀態碼多 0x1000。回傳寫完之後讀到的狀態。
+        """
+        try:
+            node = self._node(path)
+            node.SetAttributeValue(67, True, 1 if on else 0)
+            now = self._node(path).AttributeValue(67)
+            return _ok({"path": path, "active": None if now is None else bool(now)})
+        except BridgeError as exc:
+            return _err(exc.code, exc.detail)
+        except Exception as exc:
+            return _err("COM_ERROR", repr(exc))
+
+    def model_library(self, path: str | None = None) -> dict:
+        """使用者的模型庫（.apm，Library > References）。給 path 就載入（已經載入的不重複載），回目前載入的庫。"""
+        if self.app is None:
+            return _err("NOT_CONNECTED")
+        try:
+            libs = self.app.LibRef
+
+            def one(read, i):
+                try:                    # 模型自己帶著的庫沒有檔案，LibraryPath 會丟例外（V14 開 BatchSep 範例實測）
+                    return read(i)
+                except Exception:
+                    return None
+
+            def loaded():
+                return [{"name": one(libs.LibraryName, i), "path": one(libs.LibraryPath, i)} for i in range(libs.CountLibs)]
+            have = loaded()
+            if path:
+                full = os.path.abspath(path)
+                if not os.path.isfile(full):
+                    return _err("FILE_NOT_FOUND", full)
+                if os.path.normcase(full) not in [os.path.normcase(str(x["path"])) for x in have]:
+                    libs.InsertLibrary(full, 0)
+                    have = loaded()
+            return _ok({"libraries": have})
+        except Exception as exc:
+            return _err("COM_ERROR", repr(exc))
+
     def children(self, path: str) -> dict:
         try:
             node = self._node(path)
@@ -1269,6 +1696,7 @@ class Bridge:
         "compstatus": 12,    # HAP_COMPSTATUS
         "recordtype": 6,
     }
+    _ENTERED = 11            # HAP_USERENTERED 這個值是使用者（或工具）輸入的，不是 Aspen 的預設
 
     def _record(self, node, detail: str) -> dict | None:
         """把一個節點壓成純資料。
@@ -1284,8 +1712,17 @@ class Bridge:
                 return None
             return None if code is None else {"compstatus": code}
 
+        if detail == "entered":
+            # 先只問一個屬性，有輸入過的才讀完整紀錄：一個 HEATER 有值的欄位七十幾個，
+            # 輸入過的只有兩三個。
+            try:
+                if node.AttributeValue(self._ENTERED) != 1:
+                    return None
+            except Exception:
+                return None
+
         try:
-            value = node.Value
+            value = _plain(node.Value)
         except Exception:
             value = None
 
@@ -1301,30 +1738,62 @@ class Bridge:
                 pass
             return entry
 
+        # 完整紀錄。一次 COM 呼叫約 0.7 毫秒，RadFrac 的輸入有一千三百個節點，少問一個屬性就省一秒。
+        # 每個輸入欄位只問用得到的：輸出變數、完成度、物件型別這三項只對輸出和物件節點有意義；單位索引
+        # 只對有單位類別的欄位有意義。省掉的項目以前回的也是空值（2026-12-31 逐節點比對）。
         entry: dict = {"value": value}
-        for key, code in self._ATTRS.items():
+
+        def ask(key):
             try:
-                raw = node.AttributeValue(code)
+                raw = node.AttributeValue(self._ATTRS[key])
             except Exception:
-                continue
-            if raw is None:
-                continue
-            # 屬性 5 是選項清單，是物件不是純量，另外處理
-            entry[key] = raw
+                return None
+            if raw is not None:
+                entry[key] = raw
+            return raw
+
+        field = ask("enterable") == 1
+        ask("prompt")
+        if ask("pq") or not field:
+            ask("um")
+        ask("basis")            # 沒有單位的欄位也可能有基準（FLOW 的 MOLE-FRAC、BASIS_RR 的 MOLE）
+        if not field:
+            for key in ("outvar", "compstatus", "recordtype"):
+                ask(key)
         try:
-            if node.Dimension not in (None, 0):
-                entry["dimension"] = node.Dimension
+            dim = node.Dimension
+            if dim not in (None, 0):
+                entry["dimension"] = dim
                 entry["unitstring"] = node.UnitString
         except Exception:
             pass
+        # 屬性 5 是選項清單，是物件不是純量，另外處理
         try:
             opts = node.AttributeValue(5)
-            if opts is not None and hasattr(opts, "Elements"):
-                entry["options"] = [opts.Elements(i).Value
-                                    for i in range(opts.Elements.Count)]
+            if opts is not None and not isinstance(opts, (str, int, float)):
+                entry["options"] = self._option_list(opts)
         except Exception:
             pass
         return entry
+
+    def _option_list(self, opts) -> list:
+        """讀一份選項清單。
+
+        整棵讀 RadFrac 的 48 秒裡有 27 秒花在這裡：三千六百個選項，光 FVN_VARIABLE 一欄就 693 個，而且
+        幾份長清單（物性方法、單位類別、填料型式）在好幾個欄位重複。長清單記住內容，下次個數相同、抽查的
+        幾項也相同就直接用；模型的結構一動（見 execute）或過了兩分鐘就全部忘掉。
+        """
+        items = _Raw(opts).children()
+        n = len(items)
+        if n <= 30:
+            return [e.Value for e in items]
+        probe = tuple(items[i].Value for i in sorted({0, 1, n // 4, n // 2, 3 * n // 4, n - 2, n - 1}))
+        kept = self._long_options.get((n, probe))
+        if kept and time.monotonic() - kept[0] < 120:
+            return list(kept[1])
+        values = [e.Value for e in items]
+        self._long_options[(n, probe)] = (time.monotonic(), values)
+        return list(values)
 
     def subtree(self, path: str, max_nodes: int = 20000,
                 detail: str = "value", max_depth: int | None = None,
@@ -1340,6 +1809,7 @@ class Bridge:
         detail="status" 只回傳帶完成度狀態（compstatus）的節點。給「整棵樹
                         哪裡沒設完」這種檢查用：實測 C10 全樹 20,393 個節點，
                         full 要 55.6 秒、status 只要 10.8 秒，判斷結果相同。
+        detail="entered" 只回傳使用者輸入過的節點，每個都是完整屬性紀錄。
         detail="value"  只回傳有值的節點。
         detail="full"   回傳每個節點的完整屬性紀錄，讓雲端不必為了問
                         「這欄位可不可輸入／說明是什麼／單位類別為何」
@@ -1350,13 +1820,14 @@ class Bridge:
         逐項往返在校內網路要 54.6 秒，一次 subtree 只要 4.1 秒。
         批次不是最佳化，是可行性前提。
         """
-        if detail not in ("status", "value", "full"):
-            return _err("BAD_ARG", "detail must be status, value or full")
+        if detail not in ("status", "entered", "value", "full"):
+            return _err("BAD_ARG", "detail must be status, entered, value or full")
         try:
             root = self._node(path)
         except BridgeError as exc:
             return _err(exc.code, exc.detail)
 
+        root = _Raw(root)
         out: dict = {}
         stack = [(path, root, None, 0)]
         visited = 0
@@ -1385,7 +1856,11 @@ class Bridge:
             if depth and cur.rsplit("\\", 1)[-1] in skip_names:
                 continue
             try:
-                for n, el in enumerate(node.Elements):
+                # 維度 0 就是葉節點；問它的 Elements 只會換來一個比較慢的例外
+                dim = (entry or {}).get("dimension") if detail == "full" else node.Dimension
+                if depth and not dim:
+                    continue
+                for n, el in enumerate(node.children()):
                     stack.append((cur + "\\" + el.Name, el, n, depth + 1))
             except Exception:
                 pass
@@ -1452,7 +1927,12 @@ class Bridge:
                 # 為什麼（實測經濟分析逾時後就是卡在這裡，最後只能殺行程）。
                 stopped = True
                 if self._run_done is not None:
-                    stopped = self._run_done.wait(STOP_WAIT_S)
+                    # 邊等邊收訊息：Aspen 停在送訊息給我們的時候，只睡不收的話 Run2() 回不來
+                    until = time.monotonic() + STOP_WAIT_S
+                    while not self._run_done.is_set() and time.monotonic() < until:
+                        pythoncom.PumpWaitingMessages()
+                        self._wait_message(0.25)
+                    stopped = self._run_done.is_set()
                 return _ok({"status": "stopped" if stopped else "still_running",
                             "stopped": stopped,
                             "waited_s": 0 if stopped else STOP_WAIT_S,
@@ -1485,6 +1965,7 @@ class Bridge:
             return _err("COM_ERROR", repr(exc))
 
         self._run_error = None
+        _note_excel(self._pid, self._path)
         self._run_done = threading.Event()
         self._run_started = time.monotonic()
 
@@ -1544,6 +2025,17 @@ class Bridge:
         threading.Thread(target=_worker, daemon=True).start()
         return _ok({"status": "started"})
 
+    @staticmethod
+    def _wait_message(seconds: float) -> None:
+        """等到有 COM 訊息進來、或時間到。
+
+        Aspen 每送一行 Control Panel 訊息都停下來等我們收；固定睡 0.25 秒的話一秒只過得去 2–4 行，訊息多的模型引擎早就算完了，
+        執行卻還要好幾分鐘（2027-01-01，範例 ammonia 等了 13 分鐘還沒完）。
+        """
+        import win32con
+        import win32event
+        win32event.MsgWaitForMultipleObjects([], False, int(seconds * 1000), win32con.QS_ALLINPUT)
+
     def run_status(self, poll_s: float = 0.0) -> dict:
         """回報引擎狀態。poll_s > 0 時最多在本地等這麼久再回報。
 
@@ -1573,6 +2065,8 @@ class Bridge:
                 self._detach_control_panel()
                 extra = {"control_panel": list(self._cp_messages),
                          "control_panel_capture": self._cp_capture}
+                if self._excel_macros_off:
+                    extra["excel_macros_off"] = True
                 # finished_at 用本機時鐘。雲端和學生電腦的時鐘不同步，
                 # 「比引擎結束還新的檔案」只能拿本機時間比。
                 extra["finished_at"] = time.time()
@@ -1586,7 +2080,7 @@ class Bridge:
                 return _ok({"status": "running", "completed": False,
                             "elapsed_s": round(
                                 time.monotonic() - self._run_started, 1)})
-            self._run_done.wait(0.25)
+            self._wait_message(0.25)
 
     _CP_END_MARKS = ("CALCULATIONS COMPLETED", "NO ERRORS OR WARNINGS",
                      "ERRORS WERE ISSUED", "WARNINGS WERE ISSUED",
@@ -1599,7 +2093,7 @@ class Bridge:
         quiet_since = start
         while time.monotonic() - start < limit_s:
             pythoncom.PumpWaitingMessages()
-            time.sleep(0.05)
+            self._wait_message(0.05)
             now = time.monotonic()
             if len(self._cp_messages) != seen:
                 seen = len(self._cp_messages)
@@ -1795,6 +2289,7 @@ class Bridge:
             return _err("UI_ERROR", repr(exc))
 
         controls: list = []
+        desktop = not root_id and not root_name
 
         def walk(ctrl, level):
             if level > depth or len(controls) >= limit:
@@ -1808,6 +2303,12 @@ class Bridge:
                     controls.append(self._describe(child, level))
                 except Exception:
                     continue
+                if desktop and level == 1 and self._pid:
+                    # 這個視窗是不是自己這一份 Aspen 的。標題認不出來：用 COM 存檔後標題仍是「Simulation 6」
+                    try:
+                        controls[-1]["mine"] = int(child.ProcessId) == self._pid
+                    except Exception:
+                        pass
                 walk(child, level + 1)
 
         walk(node, 1)
@@ -2171,14 +2672,14 @@ class Bridge:
         """列出 Aspen 目前開著的強制回應對話框（標題、文字、按鈕）。"""
         if not self._pid:
             return _ok({"dialogs": [], "note": "not connected to Aspen yet"})
+        # 螢幕鎖定、遠端桌面斷線時按不了按鈕，但視窗照樣列得到、文字照樣讀得到（2027-01-01 鎖定中實測）。整晚執行多半就是
+        # 這個狀態，所以當機的視窗還是要找；一般對話框要按才有用，照舊回 NO_INTERACTIVE_DESKTOP。
         ok, why = _interactive_desktop()
-        if not ok:
-            return _err("NO_INTERACTIVE_DESKTOP", why)
         import win32con
         import win32gui
         import win32process
 
-        candidates = []
+        candidates, lone = [], []
 
         def cb(hwnd, _):
             try:
@@ -2191,14 +2692,18 @@ class Bridge:
                 # 強制回應：有擁有者，而且擁有者被停用了
                 if owner and not win32gui.IsWindowEnabled(owner):
                     candidates.append((hwnd, owner))
+                # 介面自己當掉時的「Sorry, an error has occurred and Aspen Plus has to shut down」沒有擁有者，標題就是
+                # Aspen Plus（主視窗的標題後面有版本和檔名）。2027-01-01 重建範例 membrane2 時跳出來，執行永遠等不到結束。
+                elif win32gui.GetWindowText(hwnd).strip() == "Aspen Plus":
+                    lone.append((hwnd, 0))
             except Exception:
                 pass
             return True
 
         win32gui.EnumWindows(cb, None)
 
-        dialogs = []
-        for hwnd, owner in candidates:
+        dialogs, crashed = [], []
+        for hwnd, owner in candidates + lone:
             entry = {"hwnd": int(hwnd), "owner_hwnd": int(owner),
                      "title": win32gui.GetWindowText(hwnd),
                      "texts": [], "buttons": []}
@@ -2227,8 +2732,23 @@ class Bridge:
                 walk(dlg, 1)
             except Exception as exc:
                 entry["read_error"] = repr(exc)[:200]
-            dialogs.append(entry)
-        return _ok({"dialogs": dialogs})
+            if not entry["texts"]:          # 螢幕鎖定或遠端斷線時 UIA 讀不到；標準對話框的文字用 Win32 還讀得到
+                def grab(child, _):
+                    if win32gui.GetClassName(child) == "Static" and win32gui.GetWindowText(child).strip():
+                        entry["texts"].append(win32gui.GetWindowText(child).strip())
+                    return True
+                try:
+                    win32gui.EnumChildWindows(hwnd, grab, None)
+                except Exception:
+                    pass
+            if owner:
+                dialogs.append(entry)
+            elif re.search(r"has to shut down|unexpected error", " ".join(entry["texts"]), re.I):
+                crashed.append(entry)
+        crashed += [d for d in dialogs if re.search(r"unexpected error", " ".join(d["texts"]), re.I)]
+        if not ok and not crashed:
+            return _err("NO_INTERACTIVE_DESKTOP", why)
+        return _ok({"dialogs": dialogs, "crashed": crashed})
 
     def clock(self) -> dict:
         """本機時間。雲端要拿「點下按鈕那一刻」跟檔案時間比，就先問這個。"""
@@ -2801,14 +3321,42 @@ class Bridge:
     # ══ 派送 ════════════════════════════════════════════════════════
     OPS = (
         "connect", "create_file", "open_file", "save", "close", "app_prop",
-        "engine_files",
+        "engine_files", "attach_workbook",
         "get", "set", "children", "subtree", "add_element", "remove_element",
         "row",
         "run", "run_status", "reinit", "get_log",
         "ui_tree", "ui_find", "ui_wait", "ui_act", "sleep", "read_table",
         "clock", "fs_wait", "fs_list", "fs_read_text", "proc_status", "engine_crashes",
         "ui_modal_dialogs", "component_search", "report_env", "report_file", "inp_clean",
+        "activate", "model_library",
     )
+
+    def _guard_call(self) -> None:
+        """記下這次呼叫的開始時間；看守的執行緒還沒有就開一條。"""
+        self._in_call = time.monotonic()
+        if self._guard is None:
+            self._guard = threading.Thread(target=self._guard_loop, name="aspen-guard", daemon=True)
+            self._guard.start()
+
+    def _guard_loop(self) -> None:
+        """呼叫卡住又看到「An unexpected error has occurred. An error log has been generated in …ProcessDump….dmp」：那份 Aspen 已經壞了，
+        視窗不關呼叫永遠不回來（2027-01-01 重建 Getting Started 固體範例時五個連線各卡了半小時）。按「確定」也只是讓它結束，
+        所以直接結束那個行程，呼叫就立刻以 RPC 錯誤回來、伺服器說明 Aspen 當掉了。只看 Win32 視窗，不碰 COM。"""
+        while True:
+            time.sleep(3)
+            began, pid = self._in_call, self._pid
+            if (self._run_done is not None and not self._run_done.is_set()) or (began and time.monotonic() - began > 5):
+                try:
+                    self._excel_macros_off = _excel_notice() or self._excel_macros_off
+                except Exception:
+                    pass
+            if not began or not pid or time.monotonic() - began < 12:
+                continue
+            try:
+                if _fault_window(pid) and self._in_call == began:
+                    _kill_pid(pid)
+            except Exception:
+                pass
 
     def execute(self, op: str, args: dict | None = None) -> dict:
         if op == "batch":
@@ -2816,14 +3364,21 @@ class Bridge:
         if op not in self.OPS:
             return _err("UNKNOWN_OP", op)
         self.op_count += 1
+        if op in _STRUCTURE_OPS or op == "set" and not str((args or {}).get("path")).startswith(
+                ("\\Data\\Blocks\\", "\\Data\\Streams\\")):
+            self._long_options.clear()      # 物流、成分、區塊的清單可能變了
         if op in _UI_OPS:
             _BANNER.touch()          # 要動畫面了：提醒學生別碰滑鼠
+        if op not in ("sleep", "fs_wait", "ui_wait"):
+            self._guard_call()
         try:
             return getattr(self, op)(**(args or {}))
         except TypeError as exc:
             return _err("BAD_ARGS", repr(exc))
         except Exception as exc:
             return _err("COM_ERROR", repr(exc))
+        finally:
+            self._in_call = None
 
     def batch(self, ops: list, stop_on_error: bool = True,
               mode: str | None = None) -> dict:
