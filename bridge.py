@@ -792,6 +792,37 @@ class _UiBanner:
 _BANNER = _UiBanner()
 
 
+def _sweep_failed_open(path: str, folder: str, before: set) -> list:
+    """開不成的 .inp 留下的 _<四碼><三字>.inm／.appdf：只刪確定是這次開檔產生的。
+
+    別的 Aspen 可能正好在同一個資料夾工作，所以光看檔名不夠：.inm 是 Aspen 複製一份要開的 .inp，內容一模一樣才算；
+    同名的 .appdf 是空的才刪。其他一律不動。
+    """
+    gone = []
+    try:
+        with open(path, "rb") as fh:
+            source = fh.read()
+        for name in sorted(set(os.listdir(folder)) - before):
+            if not re.match(r"^_\d{4}[a-z]{3}\.inm$", name, re.I):
+                continue
+            copy = os.path.join(folder, name)
+            with open(copy, "rb") as fh:
+                if fh.read() != source:
+                    continue
+            empty = copy[:-4] + ".appdf"
+            for one in ([empty] if os.path.isfile(empty) and os.path.getsize(empty) == 0 else []) + [copy]:
+                for _ in range(12):             # 剛收掉的 Aspen 還沒放手：最多等 3 秒
+                    try:
+                        os.remove(one)
+                        gone.append(os.path.basename(one))
+                        break
+                    except OSError:
+                        time.sleep(0.25)
+    except OSError:
+        pass
+    return gone
+
+
 class Bridge:
     """20 個通用動作。不含業務邏輯。"""
 
@@ -890,6 +921,18 @@ class Bridge:
                         "previous_had_to_force_close": (closed.get("data") or {}).get("had_to_force_close")})
 
     def open_file(self, path: str, mode: str = "archive") -> dict:
+        """開檔，見 _open_file。開不成的 .inp 會在它的資料夾留下工作檔，這裡收掉（回報 c142：同一個資料夾堆了很多 _xxxx.*）。"""
+        folder = os.path.dirname(os.path.abspath(path))
+        try:
+            before = set(os.listdir(folder)) if str(path).lower().endswith(".inp") else None
+        except OSError:
+            before = None
+        out = self._open_file(path, mode)
+        if before is not None and not out.get("ok"):
+            _sweep_failed_open(path, folder, before)
+        return out
+
+    def _open_file(self, path: str, mode: str = "archive") -> dict:
         """開檔。mode 決定用哪個 COM 方法，由雲端指定，橋接層不替它選。
 
         archive → InitFromArchive，用於 .bkp/.apw 壓縮檔
@@ -1278,6 +1321,59 @@ class Bridge:
             return _ok({"cleaned": True, "removed_tables": removed, "path": path})
         except Exception as exc:
             return _err("COM_ERROR", repr(exc))
+
+    def inp_outline(self, path: str, max_chars: int = 400000) -> dict:
+        """.inp 的大綱：每一句的行號和關鍵字，數值換成 #、引號裡的文字拿掉（回報 7a25）。
+
+        Aspen 開不了 .inp 時只說「Unable to open file」，不說哪一行。雲端要幫忙找，但檔案內容不該離開這台電腦，
+        所以這裡只送出關鍵字和代號（區塊、物流、成分的名稱，和 list_model 給的一樣），不送數值、標題、說明、Fortran。
+        判斷哪裡不對是雲端的事。續行（& 結尾）併成一句，行號是那一句的第一行。
+        """
+        if not str(path).lower().endswith(".inp"):
+            return _err("BAD_ARG", "only an .inp file")
+        if not os.path.isfile(path):
+            return _err("FILE_NOT_FOUND", path)
+        if os.path.getsize(path) > 50_000_000:
+            return _err("TOO_BIG", "an inp larger than 50 MB is left alone")
+        with open(path, "rb") as fh:
+            lines = fh.read().decode("latin-1").splitlines()
+        quoted = re.compile(r"\"[^\"]*\"?|'[^']*'?")
+        number = re.compile(r"^[-+]?(\d+\.?\d*|\.\d+)([EeDd][-+]?\d+)?$")
+        out, used, skip, flow, start, text = [], 0, False, False, 0, ""
+        for i, raw in enumerate(lines, 1):
+            if not text:
+                if not raw.strip() or raw[0] == ";" or re.match(r"^[FfCc]( |$)", raw):
+                    continue
+                if not raw[0].isspace():
+                    word = raw.split()[0].upper()
+                    flow = word == "FLOWSHEET"
+                    # 標題、說明是使用者的文字；物性數據表只有數值
+                    skip = word in ("TITLE", "DESCRIPTION", "ACCOUNT-INFO", "PROP-DATA", "USER-PROPERT", "GLOBALSCRIPT", "SCRIPTMETHOD")
+                    if skip:
+                        out.append([i, word])
+                        used += len(word)
+                        continue
+                if skip:
+                    continue
+                start = i
+            body = raw.rstrip()
+            if body.endswith("&"):
+                text += body[:-1] + " "
+                continue
+            text += body
+            words = []
+            named = 10 ** 6 if flow else 0 if text[0].isspace() else 3      # 名稱可以是純數字（STREAM 101）：這幾個字不遮
+            for at, w in enumerate(quoted.sub("''", text).replace("=", "= ").split()):
+                w = "#" if at >= named and number.match(w) else w
+                if w != "#" or words[-1:] != ["#"]:
+                    words.append(w)
+            line = (" " if text[0].isspace() else "") + " ".join(words)
+            text = ""
+            if used + len(line) > max_chars:
+                return _ok({"lines": out, "truncated": True})
+            out.append([start, line])
+            used += len(line)
+        return _ok({"lines": out, "truncated": False})
 
     def close(self) -> dict:
         """關掉這一份 Aspen，並確認行程真的結束了。
@@ -3327,7 +3423,7 @@ class Bridge:
         "run", "run_status", "reinit", "get_log",
         "ui_tree", "ui_find", "ui_wait", "ui_act", "sleep", "read_table",
         "clock", "fs_wait", "fs_list", "fs_read_text", "proc_status", "engine_crashes",
-        "ui_modal_dialogs", "component_search", "report_env", "report_file", "inp_clean",
+        "ui_modal_dialogs", "component_search", "report_env", "report_file", "inp_clean", "inp_outline",
         "activate", "model_library",
     )
 
